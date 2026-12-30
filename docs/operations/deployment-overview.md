@@ -4,31 +4,35 @@ title: Deployment overview
 
 # Deployment overview
 
-Celeriant runs in one of two shapes. Pick deliberately; they have different durability and availability stories.
+Celeriant runs in one of two shapes. They have different durability stories, so pick deliberately.
 
 ## Standalone
 
-One process, no replication, no S3. Writes are `fdatasync`'d to local disk and acknowledged. It is the right shape for development and for workloads that can tolerate the durability of a single machine.
+One process, `--standalone`, no replication, no lease. A write is `fdatasync`'d to local disk before it is acknowledged. Right for development and for workloads that accept one machine's durability.
 
-What you give up: there is no failover and no second copy. If that node's disk dies, the data on it is gone. See [Running a single node](/operations/single-node).
+What you give up: failover and a second copy. Lose that disk, lose the data. See [Running a single node](/operations/single-node).
 
 ## Two-node cluster
 
-A leader and a follower, with S3 as the coordination layer. The leader takes writes and replicates each batch to the follower; both `fdatasync` before the leader acknowledges. Leader election runs through an S3 lease, so there is no Raft and no Zookeeper. See [Running a two-node cluster](/operations/two-node-cluster) and [Leader election and S3 leases](/operations/leader-election-s3).
+A leader and a follower, coordinated through a lease object in S3. No Raft, no ZooKeeper, no third node. The leader fsyncs each batch and replicates it to the follower, which fsyncs before it acks. If the follower is unreachable the leader uploads the batch to S3 instead. Either way, no write is acknowledged until it sits on two storage systems.
 
-This is the production shape. It survives a node loss, does rolling [upgrades](/operations/upgrading) with no read downtime and one brief write pause at leader handoff, and keeps an acknowledged write in two places: the peer's disk, or S3 while the peer is down.
+This is the production shape. It survives losing either node; writes pause while the follower takes over. See [Running a two-node cluster](/operations/two-node-cluster) and [Leader election and S3 leases](/operations/leader-election-s3).
 
 ## What both need
 
-- **A Direct-I/O-capable data directory.** The server validates `O_DIRECT` at boot and refuses to start if the filesystem silently falls back to buffered I/O. ext4 and XFS work; many overlay and encrypted filesystems do not.
-- **`seccomp=unconfined`** when running in a container, because the storage engine uses `io_uring`.
-- **Linux.** The server is Linux-only.
+- **Linux with io_uring.** The storage engine runs on Glommio. The project README asks for kernel 5.11 or later.
+- **A filesystem that honours `O_DIRECT`.** XFS or ext4. Not tmpfs, not overlayfs. The server checks this at boot and exits if Direct I/O is silently ignored.
+- **In a container:** `--security-opt seccomp=unconfined` and an unlimited `memlock` ulimit, both for io_uring.
 
 ## What only the cluster needs
 
-- **An S3 bucket that supports conditional writes** (If-Match / If-None-Match). AWS S3 supports this natively; for S3-compatible stores like MinIO, verify it before relying on it. The lease that prevents split-brain is built on it. See [Leader election and S3 leases](/operations/leader-election-s3).
-- **Synchronized clocks (NTP).** The lease checks assume node clocks agree within `--max-clock-drift-ms` (500 ms by default). A node with a skewed clock boots with only a warning and then flaps elections, so treat NTP (chrony, systemd-timesyncd, or ntpd) as a hard prerequisite, not a nicety.
+- **An S3 bucket with conditional writes.** The lease is a create-only PUT plus an ETag compare-and-swap. AWS S3 has both. For an S3-compatible store, check before you trust it. See [Leader election and S3 leases](/operations/leader-election-s3).
+- **NTP on both hosts.** Lease timing compares wall clocks. A follower that sees more than `--max-clock-drift-ms` (500 ms) of skew on a heartbeat fences itself. The boot check only warns when the kernel clock is unsynchronised; it does not refuse. Treat NTP as mandatory anyway. The project's own Pi cluster runs chrony rather than systemd-timesyncd, because timesyncd let the clocks drift past the threshold under load.
 
 ## Sizing
 
-Shards default to the CPU count; one core owns one shard. Memory defaults to about 80% of available RAM for caches, and is bounded regardless of how many aggregates you store. NVMe is strongly preferred: the whole design assumes fast local disk. See [Configuration](/operations/configuration) to tune any of this.
+- **Shards** default to the CPU count, one core per shard. The count is written to `server_meta.toml` on first boot and cannot change afterwards, so pin `--num-shards` explicitly in production. A default that tracks the CPU count breaks the day you move the data directory to a bigger machine.
+- **Memory** defaults to 80% of detected memory (`--memory-consumption-percent`), where "detected" is the smaller of physical RAM and the cgroup limit. The caches are bounded, so memory does not grow with the number of aggregates.
+- **Disk**: the design assumes fast local disk. The EC2 reference stack defaults to instance-store NVMe and the Pi cluster runs on NVMe drives.
+
+See [Configuration](/operations/configuration) for every flag.

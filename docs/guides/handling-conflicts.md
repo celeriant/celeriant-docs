@@ -4,62 +4,96 @@ title: Handling concurrency conflicts
 
 # Handling concurrency conflicts
 
-When a conditional write loses a race, the server rejects it and nothing is appended. The fix is a read-decide-write loop that re-runs on conflict. See [Optimistic concurrency](/concepts/optimistic-concurrency) for the concept.
+Two writers read version 7, both decide, both write with `expectedVersion: 7`. One lands and the aggregate moves to 8. The other is rejected with 2003 and nothing of it is appended. The loser has to catch up, decide again on the new state, and retry. See [Optimistic concurrency](/concepts/optimistic-concurrency) for the concept.
+
+## The guard
+
+`expectedVersion` is compared with the aggregate's current version, the batch count that `AggregateEventBatch.AggregateVersion`, `WriteResponse.MaxAggregateVersion` and `AggregateDetailsResponse.MaxAggregateVersion` all report.
+
+- `expectedVersion: n` commits only if the aggregate is at exactly `n`.
+- `expectedVersion: 0` with `allowCreate: true` commits only if the aggregate does not exist yet. Two creators race cleanly: one wins, the other gets 2003.
+- `null` (the default) skips the check.
+
+A stale pin throws `WriteOccException` (2003). `Conflicts` contains every OCC mismatch from the same decision, sorted by the unsigned numeric `(org_id, aggregate_type_id, aggregate_id)` tuple. Each record has `Key`, `Expected` and `Current`; `ExpectedVersion` and `CurrentAggregateVersion` expose the first record. Delete OCC uses `DeleteOccException` (4002) with the same list.
+
+For a multi-aggregate request, inspect the whole list and reconsider the whole operation. Other validation errors can take precedence, so a missing or deleted guard is not an OCC record. To check a head without appending to it, use an [atomic write guard](/guides/multi-aggregate-writes#check-another-aggregate-without-appending). A valid OCC response leaves the connection reusable; malformed, miscorrelated or wrong-operation responses retire it and do not trigger a mutation replay.
 
 ## The loop
 
+Keep the folded state and its version between attempts, and catch up from where you stopped instead of replaying from 1.
+
 ```csharp
-while (true)
+using Celeriant.Client.Errors;
+using Celeriant.Client.Requests;
+using Celeriant.Client.Serialization;
+
+const int MaxAttempts = 5;
+var state = OrderState.Empty;
+long version = 0;
+
+for (int attempt = 1; ; attempt++)
 {
-    // 1. read the aggregate's current version, and fold its events into state
-    var details  = await pool.AggregateDetailsAsync(new AggregateDetailsRequest { AggregateKey = key });
-    long version = details.MaxAggregateVersion;     // the version we guard against
-    var state    = await LoadState(key);           // fold the stream; see Reading and replaying
-
-    // 2. decide against that state
-    if (!state.CanShip())
-        throw new InvalidOperationException("cannot ship");
-
+    // 1. catch up
     try
     {
-        // 3. write, guarded on the version we read
-        await pool.WriteAsync(key,
-            events: [new AggregateEvent
-            {
-                ClientSeq = state.NextClientIndex,
-                EventTypeMajor   = 1,
-                EventTimestamp   = DateTimeOffset.UtcNow,
-                EventValue       = shipped,
-            }],
-            clientId: writerId,
-            expectedVersion: version,
-            enforceClientIdempotency: true);
-        break; // committed
+        await foreach (var batch in pool.ReadAllAsync(key, ReadFilters.From(version + 1)))
+        {
+            foreach (var e in batch.Events)
+                state = state.Apply(e);
+            version = batch.AggregateVersion;
+        }
     }
-    catch (WriteOccException)
+    catch (AggregateNotFoundException)
     {
-        // someone moved the aggregate after step 1; loop, re-read, re-decide
+        // not created yet: state stays empty, version stays 0
+    }
+
+    // 2. decide on that state
+    if (state.IsShipped)
+        return;                                   // already done, possibly by our own earlier attempt
+    if (!state.CanShip)
+        throw new InvalidOperationException("order cannot ship");
+
+    // 3. write, guarded on the version the decision was made against
+    try
+    {
+        await pool.WriteAsync(key,
+            [AggregateEventExtensions.Create(OrderShippedType, new OrderShipped(DateTimeOffset.UtcNow), JsonEventSerializer.Default)],
+            clientId: writerId,
+            expectedVersion: version);
+        return;
+    }
+    catch (WriteOccException) when (attempt < MaxAttempts)
+    {
+        // someone moved the aggregate: loop, catch up, re-decide
+    }
+    catch (RequestOutcomeUnknownException) when (attempt < MaxAttempts)
+    {
+        // sent, no answer: it may have landed. Catching up shows which.
     }
 }
 ```
 
-`LoadState` is a fold of the stream (from the start, or from a snapshot); see [Reading and replaying](/guides/reading-and-replaying). The conflict is caught as a typed `WriteOccException` (error 2003). Every operation throws its own typed exception under `CeleriantErrorException`, so catch that and switch on `e.Error.ErrorCode` if you prefer a single handler.
+A `WriteOccException` on the last attempt propagates. That is deliberate.
 
-## The new-aggregate case
+:::note RequestOutcomeUnknownException needs client 0.9.0
+`RequestOutcomeUnknownException` arrives in the .NET client's 0.9.0 release. It means the request was fully written and no answer came back, and the pool never re-sends it to another node. On 0.8.0 the same situation surfaces as `CeleriantTimeoutException` or `ConnectionFailedException`; catch those in its place.
+:::
 
-`expectedVersion` is the aggregate's current version, which is `AggregateDetailsAsync(...).MaxAggregateVersion`. For a brand-new aggregate, pass `expectedVersion: 0` with `allowCreate: true`: it commits only if the aggregate does not yet exist, so two creators race cleanly.
+## When is the ambiguous case safe to loop on?
 
-## The four ways a write retry resolves
+Catching up after an unknown outcome works here because the decision is a pure function of state. If the ship event landed, the fold sees `IsShipped` and stops. If it did not, the version is unchanged and the retry goes out.
 
-Failures look alike and must be handled differently, because they interact with [idempotency](/guides/idempotency). The rule turns on one question: does the prior attempt's event already exist, and is it durable?
+It breaks for decisions that do not show up in state as "done". A deposit of 10 is a fine decision at every balance; catching up cannot tell whether your deposit is already in there, and the retry deposits twice. Those writes need a stable `ClientSeq` with `enforceClientIdempotency: true` plus an `EventId` you can look for. [Implementing idempotent writes](/guides/idempotency) has the full loop.
 
-- **Conflict** (`WriteOccException`, 2003): the world changed. Re-read, re-decide, and write a genuinely new event, re-deriving its `ClientSeq` from the caught-up state. The loop above does this.
-- **Timeout or dropped connection**: you do not know whether the write landed. Retry with the *same* `ClientSeq` after a backoff; if it did land, the retry comes back as an idempotency violation (the last case below), which tells you it is safe to stop.
-- **In-flight duplicate** (`InflightDuplicateWriteException`, 2013): a prior attempt with this `ClientSeq` was written but is not yet confirmed durable. Hold the `ClientSeq`, back off, and retry. Do not call it success yet; it could still roll back.
-- **Idempotency violation** (`IdempotencyViolationException`, 2002): an event with this `ClientSeq` landed and is durable. If yours is the only request in flight for this `clientId`, that event is your prior attempt: treat it as success and read the result back. But when concurrent requests share a `clientId`, a sibling may have taken the sequence first; then your event never landed, and this is really a conflict in disguise. The stream settles it: the reference (`celeriant_reference/src/verify.rs` in the server repo) point-reads the contested sequence and compares its `EventId`. Yours means success; a sibling's means re-derive and retry.
+One trap: the server checks the version guard before the idempotency check. Retry a landed write with the same `ClientSeq` and the same stale `expectedVersion` and you get 2003, not 2002. Catch up first, then retry.
 
-The trap is using a fresh `ClientSeq` on a timeout retry: that appends the event twice. Hold the sequence constant on anything that might already be in flight, and re-derive it only after a genuine conflict.
+## Other failures
+
+- `PoolUnavailableException` (0.9.0): the client's own pool refused before contacting any node. Nothing was sent. Retry.
+- `InflightDuplicateWriteException` (2013, idempotency enforced and the guard passed): a prior attempt with this `ClientSeq` is fsynced but not yet replicated. Hold the sequence, back off, retry. Not success yet; it can still roll back.
+- `ConnectionFailedException`: in 0.9.0, the request never reached a node, so retry after a backoff; a leader election looks like this. On 0.8.0 it can also follow a send, so treat it as unknown there. In 0.9.0 an exhausted leader walk also throws it, with the last node's error as `InnerException`, where 0.8.0 rethrew `NotLeaderException`.
 
 ## Do not retry forever
 
-A conflict means the world changed and your decision needs re-checking; it is not a transient error to mask. If your loop spins many times on one aggregate, that aggregate is genuinely hot and you have a modeling problem. Cap the retries and surface the contention.
+A conflict means the world changed. It is not a transient fault to paper over. A loop that keeps losing on one aggregate has found a hot aggregate, which is a [modeling](/guides/modeling) problem. Cap the attempts and surface the contention.

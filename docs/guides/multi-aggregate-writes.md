@@ -4,11 +4,16 @@ title: Atomic multi-aggregate writes
 
 # Atomic multi-aggregate writes
 
-Commit events to more than one aggregate in a single write that lands all-or-nothing. Use the full `WriteRequest`, which carries a map of aggregate to its events and guard. See [Consistency boundaries](/concepts/consistency-boundaries).
+A transfer debits one account and credits another. Two separate writes leave a window where money has left and not arrived, and a crash in that window needs a saga to clean up. One `WriteRequest` naming both aggregates commits both or neither, provided they live on the same shard. See [Consistency boundaries](/concepts/consistency-boundaries).
 
 ## A transfer
 
 ```csharp
+using Celeriant.Client.Requests;
+using Celeriant.Client.Serialization;
+
+var json = JsonEventSerializer.Default;
+
 await pool.WriteAsync(new WriteRequest
 {
     ClientId = writerId,
@@ -16,61 +21,118 @@ await pool.WriteAsync(new WriteRequest
     {
         [fromAccount] = new()
         {
-            Events = [new AggregateEvent { ClientSeq = nextFrom, EventTypeMajor = 1, EventTimestamp = now, EventValue = debited }],
+            Events = [AggregateEventExtensions.Create(TransferredOutType, new TransferredOut(amount, toId), json)],
             ExpectedVersion = fromVersion,
-            EnforceClientIdempotency = true,
         },
         [toAccount] = new()
         {
-            Events = [new AggregateEvent { ClientSeq = nextTo, EventTypeMajor = 1, EventTimestamp = now, EventValue = credited }],
+            Events = [AggregateEventExtensions.Create(TransferredInType, new TransferredIn(amount, fromId), json)],
             ExpectedVersion = toVersion,
-            EnforceClientIdempotency = true,
         },
     },
 });
 ```
 
-`ClientId` lives on the request (it is the writer's identity for the whole batch). Each `SingleAggregateWrite` carries its own events, its own `ExpectedVersion` guard, and its own `AllowCreate`. If any guard fails, the entire request is rejected and neither aggregate changes.
+`ClientId` sits on the request and covers every aggregate in it. Each `SingleAggregateWrite` carries its own events, `ExpectedVersion`, `AllowCreate` and `EnforceClientIdempotency`.
 
-## The constraint
+`AllowCreate` defaults to `false` here, unlike the single-aggregate `WriteAsync` overload where it defaults to `true`. Set it when the write may create an aggregate.
 
-Every aggregate in one request must live on the same [shard](/concepts/consistency-boundaries). The engine checks this at the front door, *before* validating events or guards: it computes the routed shard for each aggregate key and bails the entire request if more than one shard is involved. You get error **9001 `ShardRoutingMultipleShards`**.
+## What atomic means
 
-Whether two aggregates share a shard is decided by `routing_id % num_shards`, where `routing_id` is one of `org_id`, `aggregate_type_id`, or `aggregate_id` per the rule set at cluster init. Not configurable per request; this is a cluster-wide decision baked in at startup.
+The server checks all participants against one coherent shard state and enqueues accepted appends without yielding between the decision and enqueue. One rejection leaves every participant unchanged. Only entries with events create batches. Success retains the deployment's durability contract: local durability in standalone mode, replicated durability in a cluster.
 
-## Picking the routing rule for the invariant
+An OCC rejection throws `WriteOccException` (2003) with every conflicting key and its expected/current versions in `Conflicts`. A non-OCC error, including a missing or deleted guard target, can take precedence over that list. Re-read the relevant state and reconsider the whole request. `WriteResponse.MaxAggregateVersion` is set when exactly one entry appends events, regardless of guard count; zero or multiple append entries return `null`.
 
-| Invariant you co-commit | Pick this rule | What you give up |
+## Check another aggregate without appending
+
+Use `SingleAggregateWrite.Guard(version)` to append only while another aggregate remains at the observed head. Both keys must share a shard.
+
+```csharp
+var response = await pool.WriteAsync(new WriteRequest
+{
+    ClientId = writerId,
+    Writes = new Dictionary<AggregateKey, SingleAggregateWrite>
+    {
+        [fenceKey] = SingleAggregateWrite.Guard(fenceVersion),
+        [targetKey] = new()
+        {
+            Events = newEvents,
+            ExpectedVersion = targetVersion,
+        },
+    },
+});
+```
+
+A guard is an empty `Events` array with `ExpectedVersion` set. Both `AllowCreate` and `EnforceClientIdempotency` must be false; enabling either is malformed guard error 2014. An empty entry without a pin remains error 2000.
+
+- A genuinely absent aggregate passes version zero without being created. A positive pin on an absent aggregate returns `AggregateNotExists` (2005).
+- Deleted and pending-deleted aggregates reject every guard with the deletion/recreation error (2006), even when recreation is allowed or the preserved version matches.
+- A live aggregate compares its current head. Trimming does not change that comparison; a stale pin below the read floor is still OCC.
+- A guard adds no events, version increment, idempotency state, watch notification, WAL item or replication item.
+
+Requests containing only guards are supported. They return no aggregate version and retain durability waits and rollback checks. Success observes a condition at the decision; it does not lock or reserve it afterward. Several writers can pass the same unchanged fence. If a success response is lost, retrying can fail OCC after the fence moves. Delete/recreate can also reuse head versions, so a matching version does not establish that an aggregate was never replaced.
+
+Every write reserves `25 + 74 * N` response body bytes for its `N` pinned entries before mutation, even if the pins would pass. Client and server enforce their own ceilings. See [limits and defaults](/reference/limits-defaults#conflict-response-admission).
+
+## The shard rule
+
+Every aggregate in one request must route to the same shard. The server checks this when it routes the request, before any shard looks at events or guards, and rejects a split request with **9001 `ShardRoutingMultipleShards`** (`ShardRoutingException` in .NET, with the cluster's shard count in `NumShards`).
+
+Placement is plain modulo, no hash:
+
+```
+routing_id = org_id | aggregate_type_id | aggregate_id   (per --routing-rule)
+shard      = routing_id % num_shards
+```
+
+The routing id is the Guid read as a 128-bit big-endian integer, which is its canonical hex string read as one number. With `--reserve-coordinator-shard`, shard 0 carries no data and the formula becomes `routing_id % (num_shards - 1) + 1`. `--routing-rule`, `--num-shards` and `--reserve-coordinator-shard` are all fixed when the data directory is first initialised; the node refuses to start if they change.
+
+9001 is not a conflict. Retrying the same keys fails the same way every time.
+
+## Picking the routing rule
+
+| Aggregates you co-commit | Rule | Cost |
 |---|---|---|
-| Two aggregates in the same org (transfer between accounts in one tenant) | `org_id` | Per-tenant writes serialise on one shard |
-| Two aggregates of the same type, across orgs | `aggregate_type_id` | That type's writes serialise on one shard |
-| Independent, single-aggregate writes mostly | `aggregate_id` (default) | Multi-aggregate writes only work between *deliberately co-located* ids |
+| Any two in the same org (accounts in one tenant) | `org_id` | That tenant's writes serialise on one shard |
+| Any two of the same aggregate type | `aggregate_type_id` | That type's writes serialise on one shard |
+| Mostly single-aggregate writes | `aggregate_id` (default) | Co-committed aggregates need ids chosen to share a shard |
 
-## Co-locating aggregates
+Under `org_id` and `aggregate_type_id`, co-location is automatic within the org or type and still possible across them, if those ids share a modulus.
 
-If you are on the default rule and need a multi-aggregate write to land, you cannot pick the aggregates at random. You have to assign ids such that the modulo lines up:
+## Co-locating ids under `aggregate_id`
 
+Random Guids scatter evenly, which is what you want for single-aggregate writes and exactly what breaks pairs. If two aggregates will ever commit together, mint the second id on the first one's shard:
+
+```csharp
+using System.Globalization;
+
+// Mirrors the server's data_shard_for_routing_id.
+static int ShardOf(Guid routingId, int numShards, bool reserveCoordinatorShard = false)
+{
+    if (numShards <= 1) return 0;
+    var id = UInt128.Parse(routingId.ToString("N"), NumberStyles.HexNumber);
+    return reserveCoordinatorShard
+        ? (int)(id % (UInt128)(numShards - 1)) + 1
+        : (int)(id % (UInt128)numShards);
+}
+
+static Guid NewIdOnSameShard(Guid partner, int numShards)
+{
+    int target = ShardOf(partner, numShards);
+    while (true)
+    {
+        var candidate = Guid.NewGuid();
+        if (ShardOf(candidate, numShards) == target)
+            return candidate;
+    }
+}
 ```
-num_shards = 4
-account_A.aggregate_id = 1000   // 1000 % 4 = 0  → shard 0
-account_B.aggregate_id = 1004   // 1004 % 4 = 0  → shard 0
-```
 
-A write across A and B is accepted. Pick `1001` for B and you get error 9001. So: if you ever expect to co-commit two aggregates, allocate their ids together, off a base value that mods to the shard you want. The same logic applies to id generators; a UUID-based allocator will scatter aggregates uniformly and break this entirely.
+That takes `num_shards` draws on average. The client has no call that reports the shard count; take it from your deployment config (it cannot change after init) or from `ShardRoutingException.NumShards`.
 
-Co-location works for all routing types: `org_id`, `aggregate_type_id` and `aggregate_id`.
+This only works for pairs you know about at allocation time. Two accounts created independently and later asked to transfer will usually sit on different shards. If arbitrary pairs must co-commit, `aggregate_id` is the wrong rule; route by `org_id` or `aggregate_type_id`.
 
-If you cannot guarantee co-location at allocation time, you have the wrong rule. Re-route by `org_id` or `aggregate_type_id`.
+## Troubleshooting 9001
 
-## Troubleshooting error 9001
-
-`ShardRoutingMultipleShards (9001)` means the aggregate keys in the request hashed to different shards. Two reasons it fires:
-
-1. Your routing rule does not match your invariant (writing across orgs while routing by `org_id`, etc.). Re-route the cluster.
-2. You are on `aggregate_id` routing and the ids do not share a modulus. Re-allocate ids or re-route.
-
-This is *not* an OCC conflict. Retrying with the same keys will fail forever.
-
-## Conflicts work the same way
-
-A multi-aggregate write conflicts if any of its guards is stale. Wrap it in the same [read-decide-write loop](/guides/handling-conflicts): on `WriteOccException`, re-read every aggregate's version, re-decide, and resubmit. The entire batch is rolled back atomically on any guard failure; you never have to clean up a half-applied write.
+1. The rule does not match the invariant: a transfer across orgs on an `org_id` cluster, say. Pick the rule that groups what you co-commit. The rule is fixed at init, so that means a new cluster.
+2. `aggregate_id` routing with ids that were never co-located. Allocate them together as above.

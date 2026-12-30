@@ -4,45 +4,58 @@ title: Leader election and S3 leases
 
 # Leader election and S3 leases
 
-Celeriant elects a leader with an S3 conditional write instead of a consensus protocol. One object in the bucket is the lease; whoever holds a valid lease is the leader. That is the whole mechanism, and it is why there is no Raft to misconfigure.
+Why run Raft for exactly two nodes when an object store is already in the stack for fallback durability? Celeriant elects its leader with S3 conditional writes on one object. No third node, no log matching, no quorum to misconfigure. The price is a dependency on synchronised clocks and on S3 during partitions.
 
-## How the lease works
+## The lease object
 
-The lease lives at a known key in the bucket. A node acquires or renews it with a conditional write (create-if-absent, or compare-and-swap on the object's ETag):
+The lease is `cluster/lease.json` in the bucket (under `--s3-subfolder` if set). It holds the leader's node id, a `lease_epoch`, and an expiry. An election reads it and acts:
 
-- No lease exists: a node creates it with itself as leader.
-- A valid lease held by the other node: this node is the follower.
-- The lease is expired, or this node already holds it: it renews or takes over with a CAS. If the CAS fails because the peer got there first, it becomes the follower.
+- **No lease.** Create-only PUT with this node as leader, epoch 1. If the peer created it first, become follower.
+- **Valid lease held by the peer.** Become follower. No write.
+- **Expired lease, or one this node already holds.** Compare-and-swap on the object's ETag: renew your own at the same epoch, or take the peer's at epoch + 1. If the CAS loses, re-read and follow.
 
-Because the swap is conditional, two nodes cannot both win. The store that lies about conditional writes breaks this, which is why the bucket must genuinely support them.
+The conditional PUT is the whole safety argument, so the client pins S3's ETag-match mode explicitly rather than trusting a library default. `lease_epoch` only rises on a handoff and is stamped on every metablock a leader writes, so a superseded leader cannot produce current-epoch data.
 
-## Two leases, two jobs
+## Two leases
 
-There are two independent leases. The whole failover story falls out of keeping them straight:
+- **Heartbeat lease.** The leader sends a heartbeat on shard 0 every `--heartbeat-interval-ms` (500). Each one extends the follower's lease to the leader's timestamp plus `--heartbeat-lease-duration-ms` (1500). Each ack extends the leader's own lease the same way. This is the live authority.
+- **S3 lease.** `--s3-lease-duration-ms` (30000) from the last CAS. The durable record, and the arbiter when the nodes cannot see each other.
 
-- **Heartbeat lease** (`--heartbeat-lease-duration-ms`, 1500ms; interval 500ms): the leader heartbeats the follower over the replication connection, and every heartbeat carries the follower's lease forward. This is the live authority in normal operation. While heartbeats arrive, the follower knows the leader is alive and stays a follower.
-- **S3 lease** (`--s3-lease-duration-ms`, 30s by default): the durable, partition-proof record of who may write. It is the arbiter for the cold cases the heartbeat cannot cover, and what survives a total loss of inter-node connectivity.
+In a healthy cluster the leader never touches S3. Not for renewal, not for data. The S3 lease written at election sits there and expires. The leader only CASes S3 when it has to prove authority without the follower:
 
-The part the front page never says: in healthy two-node operation the leader does not renew the S3 lease at all. The heartbeat carries authority, so the S3 lease object just sits there long expired. The leader only writes S3 when it has to prove authority without the follower, which is exactly when it matters. Steady-state leasing therefore costs effectively nothing in S3 requests.
+1. The heartbeat that first fails after the follower was reachable triggers an immediate renewal, before other shards start uploading fallback batches.
+2. While the follower stays unreachable, it renews again once less than half the S3 lease remains.
+3. An S3 fallback upload is an acknowledgement, so it requires a CAS-confirmed lease less than `--s3-lease-duration-ms` old. Past half that age the shard asks for a renewal. Past the full age it refuses the upload and waits.
 
-## Failover and split-brain
+## Failover timing
 
-Failover is bounded by the heartbeat lease, not the S3 lease. When the leader dies, heartbeats stop, the follower's heartbeat lease expires within `--heartbeat-lease-duration-ms` (1.5s by default), and the follower challenges the S3 lease with a CAS. Because that S3 lease has been sitting expired through normal operation, the CAS wins immediately and the follower starts accepting writes. In practice that is around 1.3s, not 30s. Reads from the follower continue throughout; only writes pause, and only for that window.
+The follower challenges when its own lease expires. That lease is the later of two things: the last heartbeat's timestamp plus 1500 ms, and the S3 lease expiry it saw at its last election.
 
-The 30s S3 TTL bounds failover only in the cold cases the heartbeat cannot cover: a fresh boot with no heartbeat history, or the brief window right after a promotion before heartbeats are flowing. Outside those, the heartbeat lease times failover. Lower `--heartbeat-lease-duration-ms` for faster detection at the cost of tolerance for replication-link jitter.
+- **Warm case.** The S3 lease expired long ago. The follower challenges 1500 ms after the last heartbeat, wins the CAS, and promotes. Promotion commits the replicated tail, catches up from S3 and uploads the unconfirmed range before writes open, so the write pause is the heartbeat lease plus that work.
+- **Cold case.** The S3 lease is still live because it was written recently: a fresh election, or a renewal after a follower blip. The follower sees a valid lease held by the peer and waits for it to expire. Up to `--s3-lease-duration-ms`.
 
-A leader that cannot renew its lease fences itself and stops accepting writes, so you never get two writers. The lease, not the network, is the source of truth for who may write.
+Lowering `--heartbeat-lease-duration-ms` detects failure sooner and tolerates less jitter on the replication link. Keep it well below `--s3-lease-duration-ms`.
 
-The fence is what guarantees there are never two writers; it is not a promise that an S3-only outage immediately stops the incumbent. A healthy leader-to-follower link sustains the leader's lease via heartbeats, so a leader that loses **only** S3 (follower still reachable) keeps serving - see "[the leader keeps serving](/concepts/durability-and-safety)" during an S3 outage. The self-fence is what fires when the leader can renew *neither* via S3 *nor* by heartbeat (i.e. it is isolated from both S3 and the follower), allowing a new leader to take over safely.
+A restarted node that finds the peer's expired lease in S3 does not challenge straight away. It waits up to `min(--heartbeat-lease-duration-ms, 5000)` for a heartbeat. The peer's lease is expired because a healthy leader never renews it, not because the peer is dead.
 
-A long S3 outage stalls failover, because the lease lives in S3. It does not endanger acknowledged data, which is already on disk.
+## Fencing and split-brain
 
-The fencing rule is the one thing in this design that absolutely cannot be wrong, so it is attacked directly: the chaos harness SIGSTOPs the leader for longer than its lease, lets the follower promote, then resumes the old leader and asserts no two-writer divergence ever reaches the durable log. See [Correctness testing](/concepts/correctness-testing).
+The leader fences `--max-clock-drift-ms` (500) before its lease expires. The follower challenges at full expiry. With default timings the old leader stops writing 1000 ms after its last successful heartbeat ack; the follower cannot challenge until 1500 ms after it. That gap is the guarantee, and it only holds while the clocks agree. A follower that sees a heartbeat timestamp more than `--max-clock-drift-ms` from its own clock fences all its shards and rejects the heartbeat. Run NTP; the design doc recommends chrony, which keeps two nodes within about 1 ms.
+
+Behind the fence sit four more checks. Every write checks the node's effective status before it enters the pipeline. The follower rejects replication from a lower epoch with `StaleLease`, and the leader that receives it fences itself. The leader re-checks its status after replication succeeds and before it acknowledges. And catch-up never truncates a node's own acknowledged history.
+
+The chaos suite tests the zombie case directly: `sigstop_leader` freezes the leader past its lease, lets the follower promote, resumes the old leader, and checks it demotes without a second writer. See [Correctness testing](/concepts/correctness-testing).
+
+## When S3 is down
+
+- **S3 only.** Heartbeats keep the leader's lease alive, so it keeps serving and replicating over TCP.
+- **S3 and the follower.** The leader cannot renew anywhere. It fences when its lease runs out, and writes stop.
+- **A long S3 outage** stalls elections, because the lease lives in S3. Acknowledged data is already on disk and is not at risk. S3 calls retry with backoff forever unless `--s3-retry-max-duration-secs` caps them.
 
 ## What S3 needs
 
-- **Conditional writes** (If-Match / If-None-Match). Non-negotiable; the lease is built on them. AWS S3 has them natively; verify any S3-compatible store.
-- **IAM**: `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, and `s3:ListBucket` on the bucket (and subfolder, if used).
-- A bucket per cluster, or a distinct `--s3-subfolder` per cluster sharing one bucket.
+- **Conditional writes** (If-None-Match and If-Match). Non-negotiable. AWS S3 has them. Test any S3-compatible store before trusting it.
+- **Permissions** to get, put, delete and list objects under the cluster prefix. Catch-up lists and deletes fallback batches. The EC2 reference stack grants read-write on the bucket.
+- **One bucket per cluster**, or a distinct `--s3-subfolder` per cluster in a shared bucket.
 
-S3 here is coordination and replication fallback, not your backup. See [Backup and recovery](/operations/backup-recovery).
+S3 is coordination and replication fallback here, not a backup. See [Backup and recovery](/operations/backup-recovery).

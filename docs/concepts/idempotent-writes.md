@@ -4,60 +4,59 @@ title: Idempotent retries
 
 # Idempotent retries
 
-A network call can time out after the server committed but before you got the response. Retry naively and you double-write. Celeriant makes retries safe with a per-writer sequence number, so the same write applied twice lands once.
+A call can time out after the server committed but before you got the response. Retry naively and you write twice. Celeriant makes retries safe with a per-writer sequence number: the server refuses a sequence it has already committed.
 
-We call it idempotent retries, not "exactly-once". Exactly-once does happen here, but it takes two parts: the server refuses to apply the same sequence twice, and your client retries until it gets an answer. Celeriant can only promise its part. It cannot stop a client from changing its id, using a fresh sequence on every attempt, or giving up halfway. So the name describes the part the server actually owns.
+We call it idempotent retries, not "exactly-once". Exactly-once takes two parties: the server refuses to apply a sequence twice, and your client retries with the same sequence until it gets an answer. The server can only promise its half. It cannot stop a client changing its id, minting a fresh sequence per attempt, or giving up halfway.
 
 ## How it works
 
-The dedup key is the pair `(clientId, ClientSeq)` per aggregate, not `ClientSeq` alone. Two reasons that matters:
-
-- Multiple writers can produce the same `ClientSeq` against the same aggregate (each numbers their own events from 1). Without the `clientId`, the server would deduplicate two distinct writes by mistake; with it, each writer has its own sequence space.
-- Idempotency is enforced per-`(aggregate, clientId)`. The history is scoped to that pair. Change the `clientId` and you start over, which is exactly the silent-corruption bug below.
-
-Each writer holds a [client id](/concepts/identity) that must stay stable across restarts. Every write takes it explicitly, and the client library never invents one. Treat it like durable service config; if you let it drift (generating a fresh GUID at startup is the common mistake), the dedup history does not apply and a retried write *will* land twice. The server cannot detect this, because as far as it knows the two writes came from two different clients.
-
-The sequence also needs to survive restarts. A service can re-derive it from the stream, since its own past events are replayable. An offline client persists it locally next to the queued event (SQLite, IndexedDB). Both patterns are in the [guide](/guides/idempotency).
-
-For a given aggregate, the writer assigns a monotonic `ClientSeq` to each event it produces. With `enforceClientIdempotency: true`, the server tracks the highest `ClientSeq` it has seen for that `(aggregate, clientId)` and rejects anything at or below it.
-
-Note the server keeps only the highest sequence, not a list of every sequence seen. It cannot tell "already written" from "never written but below the mark", so issue sequences in order. A write with several events is checked by its lowest sequence: every event in the write must be new.
+Every event carries a `client_seq` you assign, and every write carries a `client_id`. For each `(aggregate, client_id)` pair the server keeps one number: the highest `client_seq` it has recorded. With `enforceClientIdempotency: true`, a write whose lowest `client_seq` is at or below that number is rejected.
 
 ```csharp
 await pool.WriteAsync(
     key,
-    events: [new AggregateEvent { ClientSeq = 7, /* ... */ }],
+    events: [new AggregateEvent { ClientSeq = 7, EventId = requestId, /* ... */ }],
     clientId: writerId,
     enforceClientIdempotency: true);
 ```
 
-If event 7 already landed, replaying it is a no-op as far as the log is concerned. The server returns `ClientIdempotencyViolation` ([error 2002](/reference/error-codes)); your client treats that as success, because the event you were trying to write is already there.
+Things that follow from that design:
 
-## The retry contract
+- **It is a high-water mark, not a set.** The server cannot tell "already written" from "never written but below the mark". Issue sequences in increasing order per aggregate and never reuse one for different data. The .NET `AggregateEventExtensions.Create` helper defaults `clientSeq` to 1; pass a real value.
+- **It is scoped per aggregate and per client id.** Two writers each counting from 1 do not collide, because their `client_id`s differ. Change the `client_id` and the history starts over.
+- **The mark moves on every write, enforced or not.** An unenforced write with `client_seq = 500` raises the mark to 500, and a later enforced write at 8 is rejected.
+- **The history lives in the log.** The mark is rebuilt from the WAL when it is not cached, so it survives restarts. There is no dedup table to lose.
 
-This turns retries into something mechanical instead of something you reason about each time:
+Each writer needs a [client id](/concepts/identity) that stays stable across restarts. Every write takes it explicitly; the client libraries never invent one. Generate a fresh GUID at startup and the dedup history no longer applies: a retried write lands twice, and the server cannot tell, because to it they came from two clients.
 
-1. Assign each event a stable `ClientSeq` before the first attempt.
-2. Send the write.
-3. On a timeout or a dropped connection, send the same events with the same `ClientSeq` again. If the write is conditional, refresh the `expectedVersion` from a fresh read first; the next section is why.
-4. A success means it landed. A `ClientIdempotencyViolation` means it had already landed. Either way, you are done.
+The sequence has to survive restarts too. A service can re-derive it from the stream, since its own past events are replayable. An offline client persists it next to the queued event. Both patterns are in the [guide](/guides/idempotency).
 
-You do not build a dedup table. You do not store "in-flight" markers. The sequence number is the dedup key, and the server owns it.
+## Two rejections, not one
+
+A duplicate sequence comes back as one of two errors, depending on where the earlier write is:
+
+- **`InflightDuplicateWrite` (2013)**: the write holding that sequence is queued, or fsynced but not yet replicated. It is not durable yet and can still roll back. Not success. Hold the sequence, back off, retry. It resolves to a clean write or a 2002.
+- **`ClientIdempotencyViolation` (2002)**: the write holding that sequence is committed. In .NET, `IdempotencyViolationException`.
+
+## What a 2002 proves
+
+Less than it looks. A 2002 proves that a committed batch on this aggregate, from this client id, recorded a sequence at or above your lowest one. It does not prove that batch holds *your* event.
+
+If your writer owns its client id alone and never reuses a sequence, the only way to hit 2002 is your own earlier attempt, so it means "already landed". Share a client id between concurrent writers (every request handler in a service, say) and a 2002 can be about a sibling's event. Two requests pick the same sequence; one loses the version check and gets a 2003; that 2003 is lost to a timeout; the loser retries its held sequence and gets a 2002 about the winner's event. Report success and the loser's write never happened.
+
+So with a shared client id, verify a 2002 before trusting it. Put your own id on the event (`EventId`), point-read the contested sequence, and compare. Yours: the earlier attempt landed. Someone else's: yours never did, so re-derive and write again. Nothing there: refuse to guess and fail retryably. The [idempotency guide](/guides/idempotency) has the read. The other option is one in-flight write per `(aggregate, client_id)` at a time.
 
 ## Combined with optimistic concurrency
 
-Idempotency and [optimistic concurrency](/concepts/optimistic-concurrency) compose, and the order of the checks is part of the contract: **the server checks the version guard first, then idempotency.** Two consequences follow.
+The server checks existence first, then the version guard, then idempotency. So resending a guarded write that already landed, with the same `expectedVersion`, gets a conflict (2003), never 2002: your own write moved the version.
 
-First consequence: a retried conditional write needs a fresh `expectedVersion`. If your prior attempt landed, the version moved, because your own write moved it. Resend the identical request and the version guard fails first: you get a conflict (2003), never "already landed" (2002).
+The retry recipe follows:
 
-So the retry recipe is: re-read, keep the same `ClientSeq` and payload, update the `expectedVersion`, send again. Now the server gives you a straight answer. Prior attempt landed: the guard passes and idempotency says 2002. Never landed: both checks pass and the write lands.
+- **Timeout**: the write may or may not have landed. Read to catch up, keep the same `client_seq` and payload, send with the fresh `expectedVersion`. Landed before: the guard passes and you get 2002 (2013 while that attempt is still in flight), which you then verify. Never landed: the write lands now.
+- **Conflict (2003)**: your request was rejected. Catch up, re-decide on the new state, take a fresh `client_seq`.
+- **2013**: hold the sequence, back off, retry.
+- **2002**: verify ownership as above.
 
-This matters because after a timeout you cannot tell who moved the version, you or another writer. The retry is how you find out. One catch: with a shared client id, a 2002 is not automatically *yours*. That is the second consequence.
+One catch in the conflict arm, on the published .NET client (0.8.0). Its pool resends a write that timed out or lost its connection to the next known node inside the same `WriteAsync` call, and a follower redirects it back to the leader. On a multi-node pool that resend can hit the version your first copy already moved, and the 2003 you see hides a write that landed. So catch up before re-deriving, and if your `EventId` is already in the stream, you are done. The Rust pool returns `RequestTimeout` or `ConnectionLostAfterSend` to you instead of resending, and .NET 0.9.0 does the same with `RequestOutcomeUnknownException`.
 
-Second consequence: the ordering protects writers sharing a client id, with one gap you must close yourself. If two concurrent writes pick the same `ClientSeq`, the loser hits the version guard and gets a conflict. It re-reads and writes its own event under a fresh sequence.
-
-That holds only if the loser *hears* the rejection. If that 2003 is lost to a timeout, the loser follows the timeout recipe, retries its held sequence, and gets a 2002 about the winner's event, not its own. It reports success; its event was never written.
-
-The root problem: `(clientId, ClientSeq)` only names your event if nobody else can mint the same name. Either keep one in-flight write per `(aggregate, clientId)` at a time, or verify a 2002 against your own request id before treating it as success. On a BFF the client id is shared by every concurrent request, so verification is the only option. The [guide](/guides/idempotency) shows it.
-
-See the [idempotency guide](/guides/idempotency) for the end-to-end pattern, including HTTP request idempotency on top.
+See the [idempotency guide](/guides/idempotency) for the full loop, including HTTP request idempotency on top.

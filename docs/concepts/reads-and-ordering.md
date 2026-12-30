@@ -4,51 +4,56 @@ title: Reads and ordering
 
 # Reads and ordering
 
-You read an aggregate's events in order, from an offset, optionally filtered. That is the whole read model on the write side: there is no query language, because Celeriant is not the read database. See [when not to use it](/introduction/when-not-to-use).
+You read one aggregate's events in order, from a version, optionally filtered. That is the whole read surface on the write side. No query language, because Celeriant is not the read database. See [when not to use it](/introduction/when-not-to-use).
 
-## Read one aggregate, in order
+## Order is the version, not the clock
 
-A read targets one aggregate and returns its events in strict order from the offset you ask for. The order is gap-free and stable: event 5 is always event 5, and it always sits between 4 and 6. That guarantee is what lets a projection fold the stream deterministically.
+Every append lands as a batch, and the server stamps the batch with the aggregate's next `aggregate_version`: 1, 2, 3, gap-free, assigned in the order the server appends. Each event inside a batch also gets a server-assigned `event_seq`. A read returns batches in version order, always. Version 5 is version 5 forever, between 4 and 6, which is what lets a projection fold the stream deterministically.
 
-## Order is the sequence, not the clock
+Timestamps play no part in that order. The event timestamp is client-supplied and untrusted; the server timestamp is metadata on the batch, not a tiebreaker. Two writers with drifting clocks still get one unambiguous order: the order the server appended them.
 
-The order is the server-assigned batch index: a monotonic sequence stamped when the write lands. Timestamps play no part in it. The event timestamp is client-supplied and untrusted, so a skewed or forged clock changes nothing about where an event sits; and even the server timestamp is metadata, not a tiebreaker. Two writes from machines with drifting clocks still have one unambiguous order: the order the server appended them.
-
-That cuts both ways. An event stamped earlier in wall-clock time but written later sits later in the stream, and it wins any last-write-wins fold. Do not build a projection that resolves conflicts by "latest timestamp wins": a client with a fast clock would silently shadow everyone else's writes. Resolve by stream position. Timestamps are for filtering and for your domain; for ordering there is one narrow exception below.
+That cuts both ways. An event stamped earlier in wall-clock time but written later sits later in the stream, and it wins any last-write-wins fold. Do not resolve conflicts with "latest timestamp wins": a client with a fast clock silently shadows everyone else. Resolve by stream position.
 
 ### The offline exception
 
-The rule above assumes every event has a stream position when you fold it. An offline-first client breaks that assumption: it applies its own events locally, before the server has assigned them a position, and peer events arrive with positions in the meantime. Two clients that were both offline can sync the same events and land on different states, because each folded its own pending events in a different effective order relative to its peer's.
+Stream order assumes every event has a position when you fold it. An offline-first client breaks that: it applies its own events locally before the server has placed them, while peer events arrive with positions. Two clients that were both offline can sync the same events and fold them in different effective orders.
 
-If your projection must converge through that window, a client-timestamp last-write-wins tiebreak is the pragmatic fix: "the later real-world action wins" gives every client the same answer regardless of sync order. It is an application-layer decision in your fold, not a server behavior, and it carries two hard conditions:
+If the projection must converge through that window, a client-timestamp last-write-wins tiebreak in your fold gives every client the same answer. It is your code, not a server behaviour, and it has two hard conditions:
 
-- **Trust boundary.** Only among a closed group of trusted writers. On an open-write aggregate, never: anyone can stamp a far-future timestamp and permanently shadow every later event on that entity. One forged event grief-locks the entity for everyone.
-- **Clamp it.** Cap incoming timestamps at your own clock plus a small skew tolerance (a few minutes) before comparing. The cap is one-sided: the future is bounded, the past is left alone. A client returning from weeks offline carries honestly old timestamps, and they should stand; those actions happened weeks ago and lose to anything done since, which is the answer you want. Do not floor old timestamps up to sync time, or a long-offline client's stale edits would shadow newer work. What the cap kills is the forged far-future value: the worst case becomes a brief shadow instead of a permanent lock.
+- **Trusted writers only.** On an open-write aggregate anyone can stamp a far-future timestamp and shadow every later event on that entity. One forged event grief-locks it for everyone.
+- **Clamp the future, not the past.** Cap incoming timestamps at your own clock plus a few minutes of skew before comparing. Leave old timestamps alone: a client back from weeks offline carries honestly old actions, and they should lose to anything done since. The cap turns a forged far-future value from a permanent lock into a brief shadow.
 
-If the trust boundary does not hold, do not reach for timestamps. Order by stream position and handle the optimistic window differently: keep your unsent local events to one side and re-apply them on top of incoming peer events until the server confirms their position. You may see a moment of divergence before sync settles; you will not see a grief-lock.
+If the trust boundary does not hold, stay on stream position: keep unsent local events to one side and re-apply them on top of incoming peer events until the server confirms their position. You may see a moment of divergence. You will not see a grief-lock.
 
-Either way the stream itself is untouched: a replay from the server returns events in batch-index order, always. The timestamp tiebreak lives in your projection.
+Either way the stream is untouched. A replay returns version order.
 
 ## Filters
 
-A read can narrow what comes back:
+Filters run on batch metadata first, so a batch that cannot match is skipped without reading its data. Surviving batches are then trimmed to the matching events.
 
-- **by offset**: from a starting batch index, optionally up to an ending one.
-- **by event type**: include only certain types, so a projection that cares about three of twenty event types does not pay for the rest.
-- **by writer**: include or exclude a given client's events.
-- **by time**: a server or event timestamp range. The event timestamp is client-supplied, so a writer with a skewed clock can land events outside the range you expect; the server timestamp is the trustworthy one.
+- **Version range.** `from_aggregate_version` (inclusive) is the only required field; an optional `to_aggregate_version` caps it. A `from` past the tip returns an empty page, not an error.
+- **Event types.** An include list, so a projection that cares about three of twenty types does not pay for the rest.
+- **Writer.** Include or exclude one client id, or one user id. Batches are single-writer, so this is a whole-batch filter.
+- **Client sequence range.** `min_client_seq` / `max_client_seq`. The point read that settles an idempotency 2002 uses this with an include-client filter; see the [idempotency guide](/guides/idempotency).
+- **Event sequence range.** `min_event_seq` / `max_event_seq`.
+- **Time.** A server timestamp range or an event timestamp range, both inclusive. The event timestamp is whatever the writer's clock said; the server timestamp is the one to trust.
 
-## Pagination
+## Paging
 
-Large aggregates page. A read returns a cursor (the next batch index); pass it back to continue. You stream a million-event aggregate in bounded memory instead of loading it whole.
+A read stops adding batches once the page would pass the server's `--max-response-size` (default 64 MiB), measured on uncompressed batch size. When it stops early, the response carries `next_aggregate_version`; pass it back as the next `from`. When it is absent you have everything. There is no fixed batch count per page (`--list-page-size` bounds the list APIs, not reads), so follow the cursor until it disappears instead of guessing.
 
-A read pages when the response would exceed the negotiated maximum response size (`--max-response-size`), not at a fixed batch count. (`--list-page-size` bounds the *list* APIs, not single-aggregate reads.) Always follow the cursor until it is absent rather than assuming a page size.
+## Trimmed history
+
+After a [trim](/concepts/retention-and-deletion), versions below the floor are gone. A read whose `from` is below the floor fails with error 1000 (`UnavailableBatchIndex`), and the error carries `minimum_available`: `BatchIndexUnavailableException.MinimumAvailableVersion` in .NET and `ReadError::UnavailableBatchIndex { minimum_available_version, .. }` in Rust. Restart from that version. `from = 1` is not "the whole stream" on a trimmed aggregate.
 
 ## Catching up and following
 
-A projection reads from its last processed offset to catch up, then [watches](/concepts/watch) for new events and follows the live tail. Combined, that is how a read model stays current; see [Building a read model](/guides/building-a-projection).
+A projection [subscribes](/concepts/watch) first, then reads from its last processed version to catch up, then follows the live tail. Reading first and subscribing second leaves a window nothing covers. See [Building a read model](/guides/building-a-projection).
 
-Reads can be routed to a follower to take load off the leader. Followers see new event batches a few ms before
-the leader, as the leader waits for durable ack before moving its own read visibility cursor. There is no 2PC (https://en.wikipedia.org/wiki/Two-phase_commit_protocol).
+## Which node answers
 
-See [Reading and replaying a stream](/guides/reading-and-replaying) for more usage details.
+Reads go to the leader by default. The leader fsyncs a batch but holds it back from readers until replication is acknowledged, by the follower or, in fallback, by S3. A standalone node makes it readable at fsync.
+
+Routing reads to followers (`RouteReadsToFollowers` in .NET, `route_reads_to_followers` in Rust) takes load off the leader, at a price: a follower applies a replicated batch but keeps it invisible until the leader's next replication message confirms it committed. Follower reads therefore trail the leader: slightly in steady state, by much more while a follower is catching up. A write you just made can read back as "aggregate does not exist". Opt in only where stale reads are fine. There is no two-phase commit anywhere in this path.
+
+See [Reading and replaying a stream](/guides/reading-and-replaying) for client code.

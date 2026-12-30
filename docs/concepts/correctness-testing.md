@@ -4,85 +4,83 @@ title: Correctness testing
 
 # Correctness testing
 
-A database that moves money is only worth what its correctness evidence is worth. Anyone can claim "no split-brain, no lost writes." The claim is free. The proof is a harness that spends all day trying to break those exact guarantees on a real cluster and failing.
+"No split-brain, no lost writes" costs nothing to claim. The evidence is a harness that attacks exactly those guarantees and fails to break them. Celeriant has three layers of it, plus unit and contract tests inside the crates. This page says what each one does and where the gaps are.
 
-So that is what Celeriant has. Not a wall of green unit tests asserting that a function returns what it was told to return. A dedicated chaos harness, `celeriant-chaos`, that runs a live two-node cluster under continuous client load, injects real faults at the OS and network layer, and then checks the durable, on-disk truth against a battery of safety and liveness invariants. If any invariant trips, the run fails. Loudly.
+## Chaos harness: `celeriant_chaos`
 
-This page covers what the harness does, what it proves, and where the gaps still are.
+The heaviest layer. It drives an already-deployed two-node cluster plus S3-compatible storage (MinIO on the Raspberry Pi 5 rig, the default target; an EC2 deploy is also supported). Same server binary you would ship, real TCP, real disks. Every action goes over SSH through the deploy directory's Makefile.
 
-## Not a simulation
+Each scenario tears down, brings the cluster up, waits for a stable leader, then runs a bench while the fault lands. The bench defaults to 4000 concurrent client tasks. Correctness is judged on a saturated cluster, mid-fault, with writes in flight.
 
-`celeriant-chaos` does not mock the network or stub the disk. It drives the same binary you would deploy, on two real nodes running in RaspberryPi5's, talking to a real S3-compatible store (MinIO), over real TCP. Faults are injected the way they actually happen in production: signals to the process, packet rules in the kernel, the clock moved out from under the node, the disk filled until writes get `ENOSPC`.
+### Faults
 
-During every scenario, thousands of concurrent writers hammer the cluster the whole time the faults are landing. Correctness is not checked on a quiet system that was nudged once. It is checked on a saturated one, mid-fault, with writes in flight.
+- **SIGKILL**: crash with no cleanup and no lease release.
+- **Graceful stop**: `systemctl stop`, to check the planned path separately from the crash path.
+- **SIGSTOP / SIGCONT**: freeze the leader past its lease, let the follower take over, then thaw the old leader and make it discover it was deposed.
+- **Partitions**: firewall DROP rules on a host and port. One direction or both, replication port and S3 port separately.
+- **Clock skew**: the host clock moved with NTP disabled. One node, or seeded random skew on both.
+- **Disk full**: the data volume filled to a small reserve with `fallocate`.
+- **S3 outage**: MinIO stopped and restarted, short and long.
 
-This is real-cluster fault injection, not a deterministic in-process simulator. Different tool, different strengths; the [gaps](#what-this-is-not) section covers what that costs.
+### Scenarios
 
-## The nemesis
+`--full` runs 28 named scenarios. The sharp ones:
 
-Every fault is a real one, applied to a real node:
+- `leader_sigkill`, `leader_graceful_stop`: the follower must promote and serve writes.
+- `leader_restart_loop`: three kill/restart cycles; leadership must actually change hands, not bounce back to the same node.
+- `partition_asymmetric`: one-way packet loss, the classic split-brain maker.
+- `bridge`: replication cut both ways while both nodes keep S3. The leader holds on S3 renewal; the follower's challenges must lose the CAS.
+- `single_node_isolation`: the leader loses its peer and S3. It must fence itself inside the lease, and the survivor promotes with no window where both ack.
+- `partition_then_kill_minio`: follower killed and MinIO stopped together. The leader has no durable second copy, so it must fence and stop acknowledging.
+- `sigstop_leader`: the zombie-leader test above.
+- `idempotency_audit_*`, `duplicate_replay`: idempotent writes through outages and blackouts, then an audit that every acknowledged `client_seq` landed exactly once. `duplicate_replay` resubmits every acked write and expects 2002 back.
+- `cas_storm`, `cas_storm_partition`: many writers at one `expected_version`. Exactly one wins; losers get a definite OCC conflict, not a timeout.
+- `nemesis_composition`: seeded concurrent partition-flap and clock-jitter loops over one bench window.
+- `schema_under_partition`: a schema registered during a partition must reach the follower and be enforced after it promotes.
 
-- **SIGKILL** - hard crash. No cleanup, no graceful step-down, no chance to release a lease. The power-cord pull.
-- **SIGTERM** - graceful stop. Tests that the planned path is clean and the chaotic path is safe, separately.
-- **SIGSTOP / SIGCONT** - process pause and resume. This is the zombie-leader test: freeze the leader for longer than its lease, let the follower take over, then thaw the old leader and watch it discover it has been deposed. This is the exact failure mode (a paused process acting past its lease) that lease-based systems get wrong.
-- **Network partition** - `nftables` rules that drop traffic on a specific host and port, including asymmetric partitions where packets flow one way but not the other. The replication link and the S3 link are partitioned independently, because they fail independently.
-- **Clock skew** - the node's system clock shoved forward, to attack the clock-drift fence directly.
-- **Disk full** - the data volume filled to within tens of MiB of capacity so the WAL hits `ENOSPC` mid-write.
-- **S3 outage** - MinIO actually stopped and restarted, not just firewalled. Short outages and minute-long ones.
+A few more run only with `--scenario`: a load sweep, a heavy cardinality fill, a cold-connect herd, and two defect reproductions (`write_outage_selfheal`, `promotion_failure_survival`) that the harness source labels as expected to fail until the server fix lands.
 
-## The scenarios
+### Checks
 
-More than twenty named scenarios compose those faults into the situations that actually take databases down. The sharp ones:
+Metric checks come from a 2 Hz Prometheus scrape of both nodes. Each scenario declares the disruption it expects; anything past that fails the run even when no data was lost.
 
-- **Leader SIGKILL under load** - hard-kill the current leader mid-bench. The follower must promote, serve writes, and lose nothing acknowledged.
-- **Three back-to-back leader kills** - kill and restart the leader three times in a row, fast. Forces repeated real failovers and checks that leadership genuinely changes hands each time rather than the same node bouncing back before the peer can promote.
-- **Asymmetric partition** - packets one direction only, the case that manufactures split-brain in systems with sloppy fencing.
-- **Partition leader from S3, link to follower intact** - the leader can still replicate to its follower but cannot reach the lease. It must keep serving, not fence itself spuriously.
-- **Kill follower and S3 simultaneously** - the catastrophic path. Both durability fallbacks removed at once. The leader must refuse to acknowledge writes it cannot make durable, rather than lie.
-- **SIGSTOP the leader past the lease TTL** - the fencing test described above.
-- **Clock skew, disk full, rolling restart, rapid partition flap** - the long tail of operational reality.
-- **Exactly-once audits under fault** - dedicated scenarios that drive idempotent writes through an S3 outage, and through a partition-then-kill-S3 blackout, then audit that every `(client, aggregate, sequence)` landed exactly once. No duplicates from retries, no gaps from drops.
+- **ExactlyOneLeader**: counts scrape ticks where the two nodes' roles do not sum to one leader. Baseline allows zero. Failover scenarios allow a bounded number, since a failover has a leaderless gap.
+- **FailoverWithinBudget**: longest leaderless run, measured to within one scrape interval.
+- **NoTruncateDroppedSelfAcked**: server counter for a rollback that dropped a write this node had acknowledged. Must stay zero.
+- **NoSameEpochDivergence**: server counter for two S3 fallback batches with the same lease epoch and different content. Must stay zero.
+- **EventualConvergence**, **WalSeqAdvanced**, **FinalLeaderWroteDuringBench**, **DistinctLeaderHosts**, **BenchThroughputFloor**, **BenchErrorsBounded**: the cluster made progress, the failover actually happened, throughput and errors stayed in bounds.
+- Bounds on elections, S3 fallbacks, heartbeat failures, shard panics, node restarts and role flips.
 
-## The invariants
+Metrics can miss a fork both nodes agree about, so the heavier scenarios stack oracles on the durable state:
 
-A scenario passes only if every one of these holds against the captured run and the post-run disk state. Each has a name in the harness; these are the ones that matter:
+- **History checkers** over the per-operation client log: idempotency, OCC, WAL monotonicity, final-read parity from both nodes. The idempotency check fails closed if any history record was dropped.
+- **Tip-fork check**: after the cluster stops, SSH to both nodes, read each shard's WAL header with `celeriant-wal-inspect`, compare write sequence and [tip hash](/concepts/audit-chain). Same sequence with different hashes is a silent fork that a sequence comparison would pass. When one node lags, the leader's entry just past the lag point must chain to the lagging node's tip.
+- **Epoch oracle**: lease epochs never decrease on a node and agree across nodes.
+- **Disk truth**: every aggregate the read-back audit flags as missing a sequence is rechecked by running `celeriant-wal-inspect` on both nodes' raw WAL files. The audit does not get to trust the read path it is auditing.
+- **Journal and resource checks**: panics, aborts and error storms in `journalctl`; fd count and RSS against a pre-bench snapshot.
 
-**Safety - the guarantees that must never break:**
+### Soak
 
-- **ExactlyOneLeader** - across both nodes, leadership summed over time is exactly one. A tick with zero or two leaders is a violation.
-- **NoSameEpochDivergence** - two nodes never commit different data under the same lease epoch. This is the cardinal split-brain safety property, checked against the durable log, not the metrics.
-- **Divergent-tip fork detection** - after the cluster is quiesced, the harness SSHes into both nodes and compares each shard's WAL **tip hash**, not just its sequence number. Two nodes at the same sequence with different tip hashes is a silent fork, and a sequence-number comparison would pass it. This check catches it, and the harder fork-wedge case where a lagging node's prefix does not actually match the leader's history.
-- **NoTruncateDroppedSelfAcked** - when a node rolls back divergent log entries during recovery, it may never drop a write it had already acknowledged to a client. Acknowledged means durable, permanently, even across a rollback. This is the no-lost-writes invariant.
+`--soak <seconds>` repeats the scenario set until the deadline, each iteration in its own report directory. It stops at the first failing iteration, or records it and keeps going with `--soak-continue-on-failure`. `--full` refuses to start on a dirty working tree, so every report maps to a commit.
 
-**Liveness - the system must also make progress, not just stay safe by stalling:**
+## Integration tests: `celeriant_integration_tests`
 
-- **FailoverWithinBudget** - the measured write-outage window during a leader failure must be under budget.
-- **EventualConvergence / WalSeqAdvanced** - a lagging node must either catch up to the leader or be provably still advancing. "Stuck at a non-zero diff" fails; "still catching up" passes.
-- **DistinctLeaderHosts / FinalLeaderWroteDuringBench** - the failover must actually happen and the promoted leader must actually serve client writes. Guards against scenarios that trivially pass because nothing moved.
-- **BenchThroughputFloor / BenchErrorsBounded** - sustained throughput stays above a floor and client errors stay within a bound, the whole time, through the faults.
+213 named tests in one binary. Each spawns its own server processes on localhost with temporary data directories; tests that need S3 start a MinIO container. Categories cover replication, election, fencing, compaction, schema, security and durability. Two kinds stand out:
 
-**Stability envelope:** every run also bounds leader elections, S3 fallbacks, heartbeat failures, shard panics, node restarts, and role flips. A scenario declares the maximum disruption it expects; exceeding it fails the run even if the safety invariants held. A failover that was supposed to happen once and happened five times is a bug, even if no data was lost.
+- **Crash durability**: SIGKILL a server under concurrent idempotent load after the log has rotated, restart on the same data, and check that every acknowledged `(client, seq)` is present exactly once with byte-exact content.
+- **Metamorphic parity**: run the same workload two ways (standalone vs cluster, leader vs follower, before vs after failover or divergence recovery) and require identical reads.
 
-## Distrusting its own read path
+## Fuzzing: `fuzz/`
 
-The strongest check in the suite refuses to trust Celeriant to grade its own homework.
+AFL++ campaigns over the decode paths that hostile or corrupted bytes reach first: wire headers, bincode payloads, datablocks, metablock accessors, bloom filters, S3 fallback batches, and CRC-valid headers and metablocks carrying hostile fields. Eight targets. The goal is fail-closed: bad bytes must error, never panic or read out of bounds.
 
-The exactly-once audit first reads back through the server's normal `read()` API to find aggregates that look like they are missing sequence numbers. Then, for every flagged entry, it throws that answer away and goes to ground truth: it SSHes into **both** data nodes, runs `celeriant-wal-inspect` directly on the raw WAL files, parses the per-batch records to extract the set of client sequences actually on disk, and reclassifies each "missing" sequence against what is physically stored.
-
-The disk-truth verifier exists because a correctness audit that trusts the same component it is auditing is not an audit. Ground truth is the bytes on the platters of two machines, read by a separate tool.
-
-## Soak
-
-A single pass is a spot check. Real corruption hides in the tail.
-
-The harness runs in soak mode: repeat the entire scenario set in a loop for as long as you point it at, twenty-four hours and up, each iteration in its own report directory. It either aborts on the first failing iteration or records failures and keeps grinding, your choice. Bugs that surface once every few hundred failovers surface here.
+Crashes found so far live in `fuzz/known_crashes/` as reproducers. `verify_known_crashes.sh` asserts they still crash, so they are tracked as open bugs, not fixed ones.
 
 ## What this is not
 
-Stated plainly, because correctness claims with the gaps hidden are worth nothing:
+- **Not deterministic simulation.** No single-threaded, seed-replayable simulator of the whole system. `--seed` replays the chaos fault schedule and jitter, not the execution, so a failure reproduces by re-running, not bit-for-bit.
+- **Not independently audited.** No third-party Jepsen engagement. The author's harness checks the author's code.
+- **One topology.** Two data nodes plus S3. No sweep across kernels, hardware generations or larger clusters.
+- **Metric sampling has limits.** A 2 Hz scrape cannot prove there was never an instant with two leaders. The durable-state oracles are what would catch the damage.
 
-- **It is not a deterministic simulation.** There is no in-process, single-threaded, seed-replayable simulator (the TigerBeetle VOPR / FoundationDB style) yet. The harness drives real wall-clock nodes, so a failure is reproduced by re-running the scenario, not by replaying a seed bit-for-bit. Deterministic simulation is on the roadmap; it is not here today.
-- **It has not been audited by a third party.** No external Jepsen engagement has been run. The harness is adversarial and the invariants are the right ones, but it is the author's harness checking the author's code. Independent verification is worth pursuing and has not happened.
-- **It runs on one cluster topology.** Two data nodes plus S3, on a fixed test cluster. It does not yet sweep hardware, kernel versions, or larger node counts.
-
-None of that is a reason to discount the evidence. It is the difference between "we tested it" and a precise claim about what was tested, how, and what remains. Take the invariants above and the fault list as the actual state of correctness testing, and weigh the gaps as real.
+Treat the fault list and checks above as the actual state of correctness testing, and weigh the gaps as real.

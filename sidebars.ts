@@ -12,7 +12,6 @@ const sidebars: SidebarsConfig = {
       items: [
         "introduction/what-is-celeriant",
         "introduction/when-not-to-use",
-        "introduction/usage-patterns",
         "introduction/coming-from-kafka",
         "introduction/coming-from-postgres",
         "introduction/architecture-overview",
@@ -41,7 +40,6 @@ const sidebars: SidebarsConfig = {
         "concepts/consistency-boundaries",
         "concepts/idempotent-writes",
         "concepts/identity",
-        "concepts/local-first-sync",
         "concepts/watch",
         "concepts/schemas",
         "concepts/encryption",

@@ -4,55 +4,125 @@ title: Building a read model
 
 # Building a read model
 
-Celeriant is the write side. To answer queries, you project the event log into a read store and query that. This is where the [eventual-consistency tradeoff](/introduction/when-not-to-use) actually lives.
+Celeriant is the write side. To answer queries you fold the event log into a read store and query that. This is where the [eventual-consistency tradeoff](/introduction/when-not-to-use) actually lives, and most of it can be engineered away.
 
-## The shape
+The pattern here follows `Celeriant.Reference/` in the .NET client repo: a banking API with a Postgres projection, run as a fleet of replicas.
 
-A projector folds events into a queryable store (Postgres here) and remembers how far it got. Two rules make it correct:
+## Two rules
 
-1. **Process in order, from a checkpoint.** Read from the last batch index you handled, apply, advance the checkpoint.
-2. **Make apply idempotent**, or update the projection and the checkpoint in one transaction, so reprocessing an event after a crash is a no-op.
+A projector folds events into a store and remembers how far it got: a cursor, the last aggregate version applied.
+
+1. **Fold in order, from the cursor.** Read from `cursor + 1`, apply, advance.
+2. **Write the projection and the cursor in one statement, guarded so the cursor never moves backwards.** A crash commits both or neither. A second folder that got there first turns yours into a no-op.
+
+The reference's persist step:
+
+```sql
+INSERT INTO account_balances (account_id, account_name, balance_cents, last_batch_index, last_client_event_index, updated_at)
+VALUES (@id, @name, @balance, @batchIndex, @clientSeq, now())
+ON CONFLICT (account_id) DO UPDATE
+SET balance_cents = @balance, last_batch_index = @batchIndex,
+    last_client_event_index = @clientSeq, updated_at = now()
+WHERE account_balances.last_batch_index < @batchIndex
+```
+
+It writes absolute values computed by the fold, never `balance = balance + @amount`. An increment applied twice is wrong; the same absolute value written twice is not.
+
+Rule 2 buys self-healing for free. If the projection write fails, do nothing clever: the events are in Celeriant, the cursor did not move, and the next catch-up replays them. The reference logs the failure and carries on.
+
+## Lazy catch-up
+
+The reference runs no background projector. Every read and write catches up the one aggregate it touches, on the request path (`AccountService.CatchUpAsync`, trimmed here):
 
 ```csharp
-// catch up from the checkpoint, then follow the live tail
-long cursor = await db.LoadCheckpoint(aggId);
+// 1. projection row and cursor, one query
+var (balance, lastBatchIndex) = await LoadRow(accountId);
 
-async Task Drain()
+// already fresh enough for this caller?
+if (minBatchIndex is long min && lastBatchIndex >= min)
+    return (balance, lastBatchIndex);
+
+// 2. fold whatever is newer than the cursor
+var newBalance = balance;
+var newBatchIndex = lastBatchIndex;
+try
 {
-    await foreach (var batch in pool.ReadAllAsync(key, ReadFilters.From(cursor + 1)))
+    await foreach (var batch in pool.ReadAllAsync(Constants.AccountKey(accountId),
+                                                  ReadFilters.From(lastBatchIndex + 1), ct))
     {
-        await using var tx = await db.BeginTransactionAsync();
-        foreach (var e in batch.Events)
-            await db.ApplyToReadModel(tx, e);          // update the projection
-        await db.SaveCheckpoint(tx, aggId, batch.AggregateVersion); // same transaction
-        await tx.CommitAsync();
-        cursor = batch.AggregateVersion;
+        foreach (var evt in batch.Events)
+            newBalance = AccountEvents.ReplayEvent(newBalance, evt);
+        newBatchIndex = batch.AggregateVersion;
     }
 }
-
-await Drain();                                          // 1. catch up
-
-await using var watch = await pool.WatchAsync(new WatchRequest { Aggregates = [aggId] });
-while (true)                                            // 2. follow
+catch (AggregateNotFoundException)
 {
-    await watch.NextAsync();
-    await Drain();                                      // re-drain from the cursor on each notification
+    return (balance, lastBatchIndex);   // no events yet
+}
+
+// 3. persist with the guarded upsert above
+if (newBatchIndex > lastBatchIndex)
+    await PersistRow(accountId, newBalance, newBatchIndex);
+return (newBalance, newBatchIndex);
+```
+
+What this buys:
+
+- **Read-your-writes per aggregate.** A read after a write catches up first, so it sees the write. That holds while reads go to the leader, the pool's default; with `RouteReadsToFollowers` a lagging follower can serve an older tip.
+- **Nothing to run.** No projector process to deploy, monitor, or restart.
+- **Fleet safety.** Any replica can catch up any aggregate. The guard makes concurrent catch-ups on one aggregate duplicated work, not duplicated effects.
+
+What it costs: every request pays a Celeriant read, which comes back empty when the row is current. And a row is only as fresh as its last visit, so a query across many aggregates ("every account over a threshold") reads stale rows for accounts nobody touched. That query needs a background projector.
+
+## The watch as a freshness hint
+
+The reference's watch does not drive the projection. It streams notifications to the browser over SSE, and the browser refetches, which runs a catch-up. The balance endpoint also takes `minBatchIndex`: pass the notification's `ToAggregateVersion` and catch-up returns early when the row is already there, so a notification the projection has already covered costs one indexed lookup. The reference's own frontend does not pass it.
+
+## A background projector
+
+When queries span aggregates, keep the whole table current. The ordering is the one from [Subscribing to live events](/guides/subscribing): subscribe first, then catch up, then follow. Reverse the first two and a write landing in between reaches neither path.
+
+```csharp
+while (!ct.IsCancellationRequested)
+{
+    try
+    {
+        // 1. subscribe
+        await using var watch = await pool.WatchAsync(new WatchRequest
+        {
+            AggregateTypes = [Constants.AccountTypeId],
+            OperationTypes = [WatchOperationType.Write],
+        }, ct: ct);
+
+        // 2. catch up, including aggregates first written while nobody was subscribed
+        await foreach (var agg in pool.ListAggregatesAsync(Constants.OrgId, Constants.AccountTypeId, ct: ct))
+            await CatchUpAsync(agg.AggregateId, minBatchIndex: agg.MaxAggregateVersion, ct: ct);
+
+        // 3. follow; minBatchIndex drops what catch-up already covered
+        while (true)
+        {
+            var response = await watch.NextAsync(ct);
+            foreach (var change in response.Events)
+                await CatchUpAsync(change.AggregateId, minBatchIndex: change.ToAggregateVersion, ct: ct);
+        }
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+        await Task.Delay(TimeSpan.FromSeconds(2), ct);   // watch died: resubscribe and catch up again
+    }
 }
 ```
 
-Updating the read model and the checkpoint in the same database transaction is the trick: a crash either commits both or neither, so on restart you resume from exactly the right place and never double-apply.
+`CatchUpAsync` is the lazy one above, reused. `minBatchIndex` is the dedupe: a notification at or below the row's cursor skips the read entirely.
 
-## Just-in-time catch-up
+The listing in step 2 is not optional. An aggregate whose first write landed before the subscribe has no row and no cursor, so nothing else would ever find it. Listing walks the whole scope, so it is a start-up and reconnect cost.
 
-The loop above keeps the read model close to live, but it still lags by the watch latency. When a read must reflect the very latest write to an aggregate, drain that aggregate inline at read time before serving:
+The outer loop is not optional either. A watch never reconnects on its own, and one that falls behind is cut off by the server. Each reconnect runs the full subscribe-then-catch-up again, because nothing was notified while it was down.
 
-```csharp
-await DrainAggregate(key);   // pull any new events into the read model now
-return await db.Query(key);  // then serve from the up-to-date projection
-```
-
-Per aggregate, that is effectively read-your-writes, at the cost of a catch-up read on the request path. It is the standard answer to "but my reads need to be current," and it is why [eventual consistency](/introduction/when-not-to-use) is not the blocker people assume. What it does not give you is a transactional snapshot across many aggregates; for that you need an RDBMS.
+Run the projector on several replicas if you like. The guarded upsert keeps them correct; they just repeat each other's reads.
 
 ## Rebuilding
 
-Because the log is the source of truth, you rebuild a read model from scratch whenever you change its shape: drop the projection and the checkpoint, and replay from batch index 1. A new read model is a new fold over the same events.
+The log is the source of truth, so a new read model is a new fold over the same events: drop the projection and its cursors, and replay from version 1.
+
+One catch: a [trimmed](/concepts/retention-and-deletion) aggregate has no version 1. `ReadAllAsync` from below the trim point throws `BatchIndexUnavailableException` (1000), and its `MinimumAvailableVersion` says where history now starts. A fold can only start there if it can be seeded: a snapshot you kept, or a snapshot event written before the trim. See [Reading and replaying](/guides/reading-and-replaying).

@@ -4,20 +4,36 @@ title: The audit chain
 
 # The audit chain
 
-Every event is hash-chained to the one before it with BLAKE3. Change, insert, or remove a past event and the chain no longer recomputes. Tampering is not prevented, it is made detectable, which is the property an audit trail actually needs.
+Every shard's WAL is a BLAKE3 hash chain. Change, insert or drop an entry and the recomputed tip stops matching. Tampering is not prevented, it is made detectable.
 
-## How the chain works
+## What is chained
 
-Each event's hash is computed over its own contents plus its predecessor's hash. The events form a chain where every link depends on the entire history before it. Alter event 50 and every hash from 50 onward changes; the recomputed chain stops matching the stored one at exactly the point of tampering.
+The unit is the metablock: one per write batch, delete tombstone, trim tombstone or schema registration. Each metablock stores `previous_tip_hash`, and the new tip is `blake3(previous_tip_hash || metablock bytes)`.
 
-This only means something because the log is [append-only and immutable](/concepts/events-and-the-log). If events could be edited in place and re-hashed, the chain would prove nothing. Immutability enforces it; the chain lets you prove it.
+The first entry chains from `GENESIS_HASH`, 32 zero bytes. The tip carries across segment rotation, so the chain runs unbroken over a shard's whole history. Shards chain independently.
+
+Three things sit outside the hash: the block CRC, and two node-local fields (`datablock_position`, `previous_aggregate_metablock_pos`). That is what lets leader and follower produce the same tip from different on-disk layouts.
+
+Payload coverage depends on size:
+
+- **Small batches** are stored inline in the metablock, so the payload bytes are hashed directly.
+- **Larger batches** live in a separate datablock. The metablock carries that datablock's CRC32C, and the CRC is what gets hashed. Accidental corruption is caught. A deliberate edit that preserves the CRC32C is not, because CRC32C is not a cryptographic hash.
+
+## What the server does with it
+
+Divergence detection, and nothing else:
+
+- A follower rejects a replication batch whose `previous_tip_hash` does not match its own tip (`TipHashMismatch`), then recovers through S3 catch-up, which walks back to the common ancestor and truncates the fork.
+- The leader checks a batch's internal chain continuity before shipping it to S3.
+
+Boot does not re-walk the chain. A node loads the tip persisted in its segment header and trusts it. The tip is not exposed through the client API.
+
+## Compaction ends verifiability for a segment
+
+Compaction rewrites a sealed segment without the batches of deleted or trimmed aggregates. It keeps the segment's original tip in the header, but the surviving metablocks no longer chain to it. After compaction, recomputation proves nothing for that segment. See [Retention and deletion](/concepts/retention-and-deletion).
 
 ## Verifying
 
-The chain lives inside the write-ahead log, not the read API. The server uses it in one place: divergence detection during replication. When leadership moves or a node rejoins after a partition, the first incoming batch's predecessor hash must match the local chain tip; a mismatch means the logs forked, and walking the chain back finds where. Batches are also checked for internal continuity before they replicate or land in S3. Boot does not re-verify the chain; a node loads its persisted tip and trusts it.
+No built-in verify command exists. `celeriant-wal-inspect <log_file> header` prints a segment's write and read tip hashes, and `range <start> <end>` prints each metablock's `previous_tip_hash`. Comparing tips across the two nodes is what the [chaos harness](/concepts/correctness-testing) does after every run to catch forks.
 
-For an audit, pull the log and recompute the chain with a script, comparing against a reference the attacker could not also rewrite: the other node's copy, a backup, or a head hash you recorded elsewhere. A match proves the history intact; the first mismatch localizes the edit. The chain is tamper-evidence, not a signature: it shows that history was altered, not who altered it. See [Verifying the audit chain](/guides/verifying-audit-chain).
-
-## Why it matters
-
-For compliance and forensics, "we believe the records are unaltered" is weaker than "we can prove it." The chain turns the audit log from a thing you trust into a thing you check. It sits alongside the other [durability and safety](/concepts/durability-and-safety) guarantees.
+A full recompute needs the raw WAL files and a script, compared against a reference an attacker could not also rewrite: the other node, a backup, or a tip hash recorded elsewhere. The chain shows that history changed, not who changed it. See [Verifying the audit chain](/guides/verifying-audit-chain).

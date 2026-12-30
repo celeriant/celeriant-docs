@@ -4,11 +4,28 @@ title: Install the server
 
 # Install the server
 
-Celeriant is a single Rust binary, Linux only. For development you run one [standalone node](/operations/single-node); for production you run a [two-node cluster](/operations/two-node-cluster).
+Celeriant is one Rust binary, Linux only: the storage engine runs on `io_uring` and Direct I/O. For development you run one [standalone node](/operations/single-node); for production a [two-node cluster](/operations/two-node-cluster).
 
-:::info Pre-release
-Prebuilt binaries and a published container image ship with the open-source release. Until then you build from source.
-:::
+Two install paths today. No prebuilt binaries are published.
+
+1. **Container image** at `ghcr.io/celeriant/celeriant`, amd64 and arm64, tagged per release (`0.2.0`) plus `latest`. Recommended; it is also the only path on macOS and Windows.
+2. **Build from source.**
+
+## Container
+
+```bash
+docker run -d --name celeriant \
+  --security-opt seccomp=unconfined \
+  --ulimit memlock=-1:-1 \
+  -p 10000:10000 \
+  -v celeriant-data:/var/lib/celeriant \
+  ghcr.io/celeriant/celeriant:0.2.0 \
+  --standalone --data-root /var/lib/celeriant --num-shards 1
+```
+
+Docker's default seccomp profile blocks `io_uring`, so `seccomp=unconfined` is required. The unlimited `memlock` matches what the repo's own Compose stack and test image set for `io_uring`. The image's entrypoint is the server binary, so everything after the image name is server flags.
+
+To build the image yourself, the repo's `Dockerfile` is two-stage: `docker build -t celeriant .`
 
 ## Build from source
 
@@ -19,30 +36,23 @@ cargo build --release -p celeriant
 # binary at ./target/release/celeriant
 ```
 
-A recent stable Rust toolchain. The build needs no exotic system libraries.
-
-## Run a node
+The workspace is Rust edition 2024, so a toolchain of 1.85 or newer.
 
 ```bash
 ./target/release/celeriant \
   --standalone \
   --data-root /var/lib/celeriant \
-  --client-port 10000
+  --num-shards 1
 ```
 
-`--data-root` must be on an `O_DIRECT`-capable filesystem (ext4 or XFS); the server checks at boot and refuses to start otherwise. Every flag has a `CELERIANT_` environment variable; see [Configuration](/operations/configuration).
+## What the server checks at boot
 
-## Or in a container
+- **Direct I/O.** It writes a deliberately misaligned block into `--data-root`. If the write succeeds, the filesystem is silently buffering instead of honouring `O_DIRECT`, and the server exits. It also exits if a 512-byte aligned write fails. Some encrypted filesystems fail the first check. XFS and ext4 enforce `O_DIRECT`; the repo's own cluster setup scripts format XFS.
+- **Ports.** It exits if the client port (default 10000) or the replication port (default 10001) is already taken, even in standalone mode.
+- **Immutable settings.** `--num-shards`, `--timestamp-precision`, `--timestamp-epoch-offset-secs`, `--routing-rule`, `--reserve-coordinator-shard` and the WAL compression settings are recorded in the data root on first start. Start again with a different value and the server refuses. `--num-shards` defaults to the CPU count, so pin it.
 
-The storage engine uses `io_uring`, so the container needs `--security-opt seccomp=unconfined` and `--ulimit memlock=-1:-1`. Build the image from the two-stage `Dockerfile` in the source tree:
+Metrics listen on port 9090 by default. Every flag also reads a `CELERIANT_` environment variable (`--data-root` is `CELERIANT_DATA_ROOT`); see [Configuration](/operations/configuration).
 
-```bash
-docker build -t celeriant .
-docker run --security-opt seccomp=unconfined --ulimit memlock=-1:-1 \
-  -p 10000:10000 -v celeriant-data:/var/lib/celeriant \
-  celeriant --standalone --data-root /var/lib/celeriant
-```
-
-For a full local cluster with S3 (MinIO) and Grafana, use the `deploy/local-cluster` Compose stack; see [Running a two-node cluster](/operations/two-node-cluster).
+For a local two-node cluster with MinIO standing in for S3, Prometheus, Loki and Grafana, use the Compose stack in `deploy/local-cluster`: `docker compose up -d --build`. See [Running a two-node cluster](/operations/two-node-cluster).
 
 Next: [install a client](/get-started/install-client).

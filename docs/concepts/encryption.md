@@ -4,18 +4,26 @@ title: Encryption
 
 # Encryption
 
-Event payloads can be encrypted per event with AES-GCM. The client encrypts before sending; the server stores ciphertext it cannot read.
+Celeriant does not encrypt data at rest. WAL segments hold whatever bytes the client sent. What it offers is a slot for client-side encryption: each event carries an optional 12-byte `iv`, stored and returned next to an opaque payload.
 
-## The server never holds your keys
+## What the server does with an `iv`
 
-You encrypt the payload client-side and send the ciphertext plus its initialization vector. The server stores those opaque bytes and the IV, and hands them back unchanged on read. It never sees plaintext and never sees a key. Decryption happens client-side too. Key management, rotation, and access are yours; a compromise of the server does not hand over readable data.
+Nothing cryptographic, and no client library (Rust or .NET) ships an encrypt or decrypt helper. Algorithm, keys, IV generation and rotation are yours. The field is documented as an AES-GCM IV; the server never checks.
 
-## What is and is not encrypted
+Setting `iv` changes three things:
 
-The **payload** is encrypted. The event's metadata is not: the type, the timestamps, and the sequence numbers stay in the clear, because the server needs them to order, filter, and serve reads without decrypting anything. So encryption protects the contents of an event, not the fact that an event of a given type occurred at a given time on a given aggregate. Model accordingly: if the existence or timing of an event is itself sensitive, that is not something payload encryption hides.
+- **Schema validation is skipped** for that event, even if its type has a [schema](/concepts/schemas).
+- **Storage compression is off** for the whole write batch. Ciphertext does not compress.
+- **Bytes round-trip unchanged.** Payload and IV come back exactly as stored.
 
-The server also cannot [schema-validate](/concepts/schemas) an encrypted payload, because it cannot read the bytes. For a given event type, choose one: server-side validation, or encryption.
+## What stays in the clear
 
-## Per event, by choice
+Only `event_value` is yours to encrypt. The server needs the rest to route, order, filter and deduplicate: org, aggregate type and id, `event_type_major`/`minor`, event and server timestamps, `event_id`, `client_id`, `user_id`, `client_seq`, versions. Encryption hides what happened, not that it happened, where, or when.
 
-Encryption is per event, so you can encrypt the sensitive streams and leave the rest plain. See [Enabling per-event encryption](/guides/encryption) for the client-side pattern, and [Durability and safety](/concepts/durability-and-safety) for where encryption sits among the other guarantees.
+## Transport and disk
+
+For the wire, turn on [TLS or mTLS](/operations/tls-mtls). For the disk, encrypt the volume underneath, and test it first: the server refuses to start when the data directory silently ignores `O_DIRECT`, and its startup check names encrypted filesystems as a known cause.
+
+## Why bother
+
+Per-subject keys give you crypto-shredding. Destroy the key and that subject's payloads are unreadable on both nodes, in S3 fallback objects and in every backup, without touching the log. See [Retention and deletion](/concepts/retention-and-deletion) and [Enabling per-event encryption](/guides/encryption).

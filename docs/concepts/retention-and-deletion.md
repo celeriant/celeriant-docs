@@ -4,36 +4,52 @@ title: Retention and deletion
 
 # Retention and deletion
 
-The log is [append-only](/concepts/events-and-the-log): you never edit an event in place. But "append-only" does not mean "grows forever and nothing can ever be removed." Two operations remove data, and they are how you bound storage and honor erasure.
+The log is [append-only](/concepts/events-and-the-log), but it does not have to grow forever. Two operations remove data: trim drops the head of a stream, delete drops the whole stream. Both are logical first and physical later, and the gap between the two is what matters for erasure.
 
 ## Trim
 
-`TrimStart` drops a prefix of an aggregate's events, keeping everything from a version onward. You give it `KeepFromAggregateVersion`; events before that become unreadable, and reads start from there.
+`TrimStart` takes an aggregate and `KeepFromAggregateVersion`. Batches below that version become unreadable. A read that starts below the new floor fails with error 1000, which reports the minimum available version.
 
-Use it for retention: an aggregate whose early history no longer matters keeps a bounded tail. Trimming does not rewrite the events that remain; it removes old ones.
+- Trimming to or below the current floor is a no-op success.
+- Past the aggregate's latest version is 3004 (`TrimIndexOutOfRange`). The newest batch always survives.
+- A missing aggregate is 3000.
+- No `ExpectedVersion` guard. Trim is a leader write, fsynced and replicated before the ack.
 
 ## Delete
 
-`Delete` removes a whole aggregate. Two flags decide what may happen after:
+`Delete` takes a map of aggregate keys, each with its own options:
 
-- `AllowRecreate`: whether the same key can be written again as a new aggregate.
-- `AllowSequenceContinuation`: if recreated, whether its event sequence continues from where the deleted one left off, or restarts.
+- `ExpectedVersion`: optional OCC guard. A mismatch is 4002.
+- `AllowRecreate`: whether the key can be written again. If false, any later write gets 2006 (`AggregateRecreateNotAllowed`), permanently.
+- `AllowSequenceContinuation`: on recreate, whether versions and event sequence numbers pick up after the deleted incarnation's last ones, or restart at version 1. Continue if downstream consumers key anything on version; they never see a number reused.
 
-Delete is guarded by `ExpectedVersion` like any conditional write, so you do not race a concurrent writer.
+A delete ack means the tombstone is durable on both copies, same contract as a write.
 
 ## Logical now, physical later
 
-Trim and delete are soft: they append a tombstone that makes the events unreadable to clients immediately, but the original bytes stay on disk until compaction rewrites the segment and drops them. Compaction runs in the background, gated by `--compaction-check-interval-secs` (2 hours by default) and a minimum reclaimable ratio (20% by default). So reclamation is deferred and conditional: a low-churn segment holding one subject's data can sit on disk for a while after the delete.
+Trim and delete append a tombstone. Reads stop returning the data at once; the bytes stay on disk until compaction rewrites the segment. Compaction runs per shard, on each node, on a timer:
 
-## PII and the right to erasure
+| Flag | Default | Effect |
+|---|---|---|
+| `--compaction-check-interval-secs` | 7200 | How often each shard looks for work |
+| `--compaction-min-reclaimable-ratio` | 0.20 | Skip a segment unless this share of its bytes is dead |
+| `--compaction-temp-dir` | `{shard_dir}/.compaction_tmp/` | Scratch space; must be on the data filesystem |
 
-Model for erasure up front: keep an entity's PII in its own aggregate (a `user-profile` stream holding name, email, address) and reference it by id from business events. Erasure is then one `Delete` of that aggregate; the order history stays intact and useful. Scatter PII through business events instead and you cannot redact it, because the log is immutable. The only path left is deleting whole streams you wanted to keep.
+Each pass compacts at most one segment per shard: the oldest sealed, fully replicated segment over the ratio. It drops deleted batches, trimmed batches and pre-recreate batches. Tombstones and schema registrations stay.
 
-For the erasure itself, the logical-physical distinction matters: delete and trim make the events unreadable at once, but the bytes are physically gone only after compaction. For a hard erasure deadline, force or await compaction rather than assuming the delete reclaimed the disk, and account for two more things:
+The active segment is never compacted. Segments are preallocated at `--shard-log-preallocate-bytes` (1 GiB by default), so on a quiet shard deleted bytes can sit in the active segment until enough new writes fill it. No command forces compaction.
 
-- **Other copies.** A two-node cluster has the data on both nodes, S3 may hold transient fallback batches, and you may have taken [backups](/operations/backup-recovery) or run downstream consumers. Erasure has to reach those too; the store removes its copies, not the ones you exported.
-- **Crypto-shredding as an alternative.** If you [encrypt](/concepts/encryption) a subject's events under a per-subject key, destroying that key renders the events unreadable everywhere at once, including in backups, without rewriting the log. For targeted erasure across copies you do not control, this is often cleaner than chasing every replica.
+## Erasure
 
-## The audit-chain tension
+Model for it up front. Keep a subject's PII in its own aggregate (a `user-profile` stream) and reference it by id from business events. Erasure is one `Delete`, and the order history stays useful. Scatter PII through business events and there is nothing to redact short of deleting the streams you wanted to keep.
 
-Deletion shrinks the log; it does not edit history within a retained range, so the [audit chain](/concepts/audit-chain) over what remains still verifies. What hash-chaining does not do is stop a stream being deleted wholesale, which is exactly what makes erasure possible. Tamper-evidence within a stream and the ability to erase a stream are different properties, and Celeriant gives you both.
+Then accept that a delete is not a hard-deadline erasure on its own:
+
+1. **Delete and wait for compaction.** Timing depends on segment fill and the interval above. Backups and downstream consumers still hold copies, and so does S3: fallback batches uploaded while the follower was unreachable are never deleted by the server (the delete path exists but nothing calls it). See [Backup and recovery](/operations/backup-recovery).
+2. **Crypto-shred.** [Encrypt](/concepts/encryption) the subject's payloads under a per-subject key and destroy the key. Unreadable everywhere at once, backups included. Metadata such as aggregate ids and timestamps stays in the clear.
+
+For a deadline, use option 2, and delete as well so the ciphertext eventually goes too.
+
+## The audit-chain cost
+
+Deletion does not edit retained events. Compaction does rewrite segments, though, and a compacted segment no longer recomputes against its stored [chain](/concepts/audit-chain) tip. Erasability and end-to-end chain verification over the same segment do not coexist.
